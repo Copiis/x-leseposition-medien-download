@@ -15,7 +15,7 @@
 // @description:ko Twitter/X에서 마지막 읽기 위치를 추적하고 동기화합니다. 수동 및 자동 옵션 포함. 새로운 게시물을 확인하면서 현재 위치를 잃지 않도록 이상적입니다. 트윗 ID를 사용하여 정확한 위치 지정을 하고, 리포스트를 지원합니다。
 // @icon https://x.com/favicon.ico
 // @namespace https://github.com/Copiis/x-leseposition-medien-download
-// @version 2026.11.18b
+// @version 2026.12.02
 // @author Copiis
 // @license MIT
 // @match https://x.com/*
@@ -642,6 +642,13 @@
         'folge ich', 'following', 'siguiendo', 'abonnements', 'seguindo', 'seguiti',
         'フォロー中', 'подписки', '正在关注', '팔로잉', 'volgend', 'följer', 'følger'
     ]);
+    const LATEST_SORT_LABELS = new Set([
+        'neueste', 'aktuell', 'latest', 'recent', 'most recent'
+    ]);
+    const POPULAR_SORT_LABELS = new Set([
+        'beliebt', 'beliebteste', 'top', 'popular'
+    ]);
+    let latestSortTriedAt = 0;
     const FOR_YOU_TAB_LABELS = new Set([
         'für dich', 'for you', 'para ti', 'pour vous', 'para você', 'per te',
         'おすすめ', 'для вас', '为你推荐', '추천', 'voor jou', 'för dig', 'til dig'
@@ -1952,44 +1959,108 @@
         return false;
     }
 
-    // Die Fläche ist eine Timeline-Zelle (cellInnerDiv, position absolute, translateY).
-    // Sie scrollt mit dem Feed und ist kein festes Element am oberen Rand.
+    function isMorePostsLabel(text) {
+        const normalized = (text || '')
+            .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+        if (!normalized || normalized.length > 80) return false;
+        if (MORE_POSTS_LABELS.has(normalized)) return true;
+        return /^(weitere|mehr)\s+(posts|beiträge)\b/.test(normalized)
+            || /^(show|see)\s+more\s+posts$/.test(normalized);
+    }
+
+    // Die Fläche scrollt mit dem Feed. X zeichnet sie nicht mehr immer als
+    // cellInnerDiv und nicht mehr immer in dem alten Blau.
     function findMorePosts() {
         const column = document.querySelector("[data-testid='primaryColumn']") || document.querySelector('main');
         if (!column) return null;
-        const buttons = column.querySelectorAll('[data-testid="cellInnerDiv"] button, [data-testid="cellInnerDiv"] [role="button"]');
         const vh = window.innerHeight || 800;
         let best = null;
         let bestDist = Infinity;
-        for (const button of buttons) {
-            if (button.closest('article')) continue;
-            if (!pillHostIsShown(button)) continue;
-            const raw = (button.innerText || button.textContent || '')
-                .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
-                .replace(/\s+/g, ' ')
-                .trim();
-            if (!MORE_POSTS_LABELS.has(raw.toLowerCase())) continue;
-            const blueNode = button.querySelector('[style*="29, 155, 240"], [style*="29,155,240"]');
-            let blue = !!blueNode || morePostsBlue(button);
-            if (!blue) {
-                const labelled = button.querySelectorAll('div, span');
-                for (const node of labelled) {
-                    if (morePostsBlue(node)) {
-                        blue = true;
-                        break;
-                    }
-                }
-            }
-            if (!blue) continue;
-            const rect = button.getBoundingClientRect();
+        const seen = new Set();
+        for (const node of column.querySelectorAll('button, [role="button"], span')) {
+            const raw = (node.innerText || node.textContent || '');
+            if (!isMorePostsLabel(raw)) continue;
+            let host = node.closest('button, [role="button"]') || node;
+            if (host.closest('article') || seen.has(host) || !pillHostIsShown(host)) continue;
+            const hostText = (host.innerText || host.textContent || '').replace(/\s+/g, ' ').trim();
+            if (hostText.length > 80) continue;
+            const rect = host.getBoundingClientRect();
             if (rect.width < 40 || rect.height < 12) continue;
+            seen.add(host);
             const dist = rect.bottom < 0 ? -rect.bottom : (rect.top > vh ? rect.top - vh : 0);
             if (dist < bestDist) {
                 bestDist = dist;
-                best = { host: button, text: raw, more: true };
+                best = { host, text: hostText, more: true };
             }
         }
         return best;
+    }
+
+    function feedEndsEarly() {
+        const posts = feedArticles();
+        if (!posts.length) return false;
+        const last = posts[posts.length - 1];
+        const rect = last.getBoundingClientRect();
+        const view = window.innerHeight || 800;
+        return rect.bottom < view - 8 && scrollRoomBelow() < 120;
+    }
+
+    function menuItemLabel(el) {
+        return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    }
+
+    function menuItemChosen(el) {
+        if (!el) return false;
+        if (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true') return true;
+        return el.querySelectorAll('svg').length > 0;
+    }
+
+    // Beliebt hört nach den neuesten Beiträgen auf. Neueste lädt weiter nach unten.
+    async function ensureLatestSort() {
+        if (!onHome() || followingTab === false) return false;
+        if (Date.now() - latestSortTriedAt < 20000) return false;
+        const tab = homeTabNodes().filter((node) => node.kind === 'following')[0];
+        const icon = tab && tab.host.querySelector('svg');
+        if (!icon) return false;
+        latestSortTriedAt = Date.now();
+        const clickIcon = () => icon.dispatchEvent(new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            view: window
+        }));
+        clickIcon();
+        await sleep(400);
+        const options = document.querySelectorAll(
+            '[data-testid="Dropdown"] [role="menuitem"], [data-testid="Dropdown"] > div, [data-testid="sheetDialog"] [role="menuitem"]'
+        );
+        let latest = null;
+        let popular = null;
+        for (const option of options) {
+            const label = menuItemLabel(option);
+            if (LATEST_SORT_LABELS.has(label)) latest = option;
+            else if (POPULAR_SORT_LABELS.has(label)) popular = option;
+        }
+        if (!latest) {
+            if (options.length) clickIcon();
+            return false;
+        }
+        const latestOn = menuItemChosen(latest);
+        const popularOn = menuItemChosen(popular);
+        if (latestOn && !popularOn) {
+            clickIcon();
+            log('Init', 'Folge ich steht auf Neueste');
+            return false;
+        }
+        if (popular && popularOn && !latestOn) {
+            latest.click();
+            log('Init', 'Folge ich auf Neueste gestellt, damit ältere Beiträge laden');
+            return true;
+        }
+        clickIcon();
+        return false;
     }
 
     // Klick während der Suche. Die laufende Suche bleibt, die Zelle lädt die fehlenden Posts.
@@ -2641,6 +2712,14 @@
                 const stillNewer = spanStillNewer(ageSpan());
                 const mapKeepsGoing = orderedKeys.length > 0;
                 const stuckBottom = !didMove && !changed && scrollRoomBelow() < 80;
+                if (stuckBottom && stillNewer) {
+                    const switched = await ensureLatestSort();
+                    if (switched && still()) {
+                        emptyWaits = 0;
+                        await sleep(800);
+                        continue;
+                    }
+                }
                 if (changed) {
                     emptyWaits = 0;
                 } else if (stuckBottom) {
@@ -3094,6 +3173,7 @@
         if (phase === 'idle') {
             ingestDomOrder();
             showBookmark();
+            if (feedEndsEarly()) void ensureLatestSort();
         }
     }
 
